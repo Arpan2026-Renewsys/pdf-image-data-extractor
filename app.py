@@ -1,151 +1,70 @@
-import os, re, uuid, io
+import os,re,io,uuid
 from pathlib import Path
-from flask import Flask, render_template, request, send_file, jsonify
-from werkzeug.utils import secure_filename
-import fitz
+from flask import Flask,render_template,request,send_file,jsonify
+import fitz,pytesseract
 from PIL import Image
-import pytesseract
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.styles import Font,PatternFill
 from openpyxl.utils import get_column_letter
-
-APP_DIR = Path(__file__).resolve().parent
-UPLOAD_DIR = APP_DIR / "uploads"
-UPLOAD_DIR.mkdir(exist_ok=True)
-ALLOWED = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB total request
-
-# If Tesseract is installed but not on PATH, set its full path here, e.g.:
-# pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-
-def normalize_text(s):
-    return (s or "").replace("\u00a0", " ").replace("\r", "\n")
-
-def extract_pdf_text(path):
-    doc = fitz.open(path)
-    chunks = []
-    for page in doc:
-        chunks.append(page.get_text("text"))
-    return normalize_text("\n".join(chunks))
-
-def ocr_image(image):
-    # Improve legibility for common scanned inspection documents.
-    image = image.convert("RGB")
-    return pytesseract.image_to_string(image, config="--oem 3 --psm 6")
-
-def get_document_text(path, ext):
-    if ext == ".pdf":
-        text = extract_pdf_text(path)
-        if len(re.sub(r"\s+", "", text)) >= 25:
-            return text, "PDF text"
-        # Scanned PDF: OCR each page
-        doc = fitz.open(path)
-        pages = []
-        for page in doc:
-            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-            img = Image.open(io.BytesIO(pix.tobytes("png")))
-            pages.append(ocr_image(img))
-        return normalize_text("\n".join(pages)), "OCR"
-    else:
-        with Image.open(path) as img:
-            return normalize_text(ocr_image(img)), "OCR"
-
-def extract_pmax(text):
-    # Accept labels such as Pmax, P-max, P max, Maximum Power and values in W.
-    patterns = [
-        r"(?i)\bP\s*[-_]?\s*max\b\s*[:=]?\s*([0-9]{2,4}(?:[.,][0-9]+)?)\s*(?:W|watt(?:s)?)?",
-        r"(?i)\bmaximum\s+power\b\s*[:=]?\s*([0-9]{2,4}(?:[.,][0-9]+)?)\s*(?:W|watt(?:s)?)?"
-    ]
-    for pat in patterns:
-        m = re.search(pat, text)
-        if m:
-            return m.group(1).replace(",", ".") + (" W" if re.search(r"(?i)\b(?:W|watt)", m.group(0)) else "")
-    # Some OCR output separates label and value onto adjacent lines.
-    lines = [x.strip() for x in text.splitlines() if x.strip()]
-    for i, line in enumerate(lines):
-        if re.search(r"(?i)\bP\s*[-_]?\s*max\b", line):
-            candidate = re.search(r"([0-9]{2,4}(?:[.,][0-9]+)?)", line)
-            if not candidate and i + 1 < len(lines):
-                candidate = re.search(r"([0-9]{2,4}(?:[.,][0-9]+)?)", lines[i+1])
-            if candidate:
-                return candidate.group(1).replace(",", ".")
-    return "Not found"
-
-def extract_serial(text):
-    # Prioritize long alphanumeric module identifiers, including R530... formats.
-    patterns = [
-        r"(?i)\bR\d{10,20}\b",
-        r"(?i)\b(?:module\s*)?(?:serial\s*(?:no|number)?|s/?n)\s*[:#=\-]?\s*([A-Z0-9][A-Z0-9\-]{7,24})",
-        r"(?i)\b[A-Z0-9]{12,22}\b"
-    ]
-    for idx, pat in enumerate(patterns):
-        m = re.search(pat, text)
-        if m:
-            return m.group(1) if idx == 1 else m.group(0)
-    return "Not found"
-
-@app.route("/")
-def index():
-    return render_template("index.html")
-
-@app.route("/extract", methods=["POST"])
+app=Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"]=150*1024*1024
+tmp=Path("/tmp/extractor_uploads");tmp.mkdir(exist_ok=True)
+allowed={".pdf",".png",".jpg",".jpeg",".tif",".tiff",".bmp",".webp"}
+def ocr(im): return pytesseract.image_to_string(im.convert("RGB"),config="--oem 3 --psm 6")
+def readfile(p,e):
+ if e==".pdf":
+  d=fitz.open(p); t="\\n".join(x.get_text("text") for x in d)
+  if len(re.sub(r"\\s+","",t))>25:return t,"PDF text"
+  return "\\n".join(ocr(Image.open(io.BytesIO(x.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).tobytes("png")))) for x in d),"OCR"
+ with Image.open(p) as im:return ocr(im),"OCR"
+def fields_from(t):
+ out=[];seen=set()
+ for line in t.replace("\\r","\\n").splitlines():
+  for part in re.split(r"\\s{2,}",line.strip()):
+   if ":" not in part:continue
+   k,v=[re.sub(r"\\s+"," ",x).strip(" :;|") for x in part.split(":",1)]
+   if not k or not v or len(k)>65 or len(v)>180 or not re.search("[A-Za-z]",k):continue
+   sig=(k.casefold(),v.casefold())
+   if sig not in seen:seen.add(sig);out.append({"field":k,"value":v})
+ return out
+def special(fs,term):
+ return next((x["value"] for x in fs if term in x["field"].casefold()),"Not found")
+@app.get("/")
+def home():return render_template("index.html")
+@app.post("/extract")
 def extract():
-    files = request.files.getlist("files")
-    if not files or all(not f.filename for f in files):
-        return jsonify({"error": "Please select at least one PDF or image."}), 400
-    results = []
-    for f in files:
-        if not f.filename:
-            continue
-        original = Path(f.filename).name
-        ext = Path(original).suffix.lower()
-        if ext not in ALLOWED:
-            results.append({"file_name": original, "pmax": "Unsupported file", "serial": "Unsupported file", "method": "-"})
-            continue
-        safe = secure_filename(Path(original).stem) or "document"
-        saved = UPLOAD_DIR / f"{uuid.uuid4().hex}_{safe}{ext}"
-        f.save(saved)
-        try:
-            text, method = get_document_text(saved, ext)
-            results.append({
-                "file_name": original,
-                "pmax": extract_pmax(text),
-                "serial": extract_serial(text),
-                "method": method
-            })
-        except Exception as e:
-            results.append({"file_name": original, "pmax": "Extraction error", "serial": str(e)[:120], "method": "-"})
-        finally:
-            try: saved.unlink()
-            except OSError: pass
-    return jsonify({"results": results})
-
-@app.route("/export", methods=["POST"])
+ fs=request.files.getlist("files")
+ if not fs or all(not x.filename for x in fs):return jsonify(error="Select files first"),400
+ out=[]
+ for f in fs:
+  if not f.filename:continue
+  name=Path(f.filename).name;e=Path(name).suffix.lower()
+  if e not in allowed:out.append({"file_name":name,"fields":[],"method":"Unsupported","pmax":"-","serial":"-","tag_id":"-","full_text":""});continue
+  p=tmp/(uuid.uuid4().hex+e);f.save(p)
+  try:
+   t,m=readfile(p,e);a=fields_from(t)
+   out.append({"file_name":name,"fields":a,"method":m,"pmax":special(a,"pmax"),"serial":special(a,"serial"),"tag_id":special(a,"tag id"),"full_text":t})
+  except Exception as ex:out.append({"file_name":name,"fields":[],"method":"Error","pmax":"-","serial":str(ex)[:100],"tag_id":"-","full_text":""})
+  finally:
+   try:p.unlink()
+   except:pass
+ return jsonify(results=out)
+@app.post("/export")
 def export():
-    data = request.get_json(silent=True) or {}
-    rows = data.get("results", [])
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Extraction Results"
-    headers = ["File Name", "Pmax", "Module Serial Number", "Extraction Method"]
-    ws.append(headers)
-    for cell in ws[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="1F4E78")
-        cell.alignment = Alignment(horizontal="center")
-    for row in rows:
-        ws.append([row.get("file_name", ""), row.get("pmax", ""), row.get("serial", ""), row.get("method", "")])
-    widths = [48, 18, 30, 20]
-    for i, width in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = width
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = ws.dimensions
-    output = io.BytesIO()
-    wb.save(output)
-    output.seek(0)
-    return send_file(output, as_attachment=True, download_name="extraction_results.xlsx",
-                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+ rs=(request.get_json(silent=True) or {}).get("results",[])
+ w=Workbook();s=w.active;s.title="All Extracted Fields";s.append(["File Name","Field / Parameter","Extracted Value","Method"])
+ for c in s[1]:c.font=Font(bold=True,color="FFFFFF");c.fill=PatternFill("solid",fgColor="1F4E78")
+ for r in rs:
+  for x in r.get("fields",[]):s.append([r.get("file_name",""),x["field"],x["value"],r.get("method","")])
+ for i,n in enumerate([42,32,55,18],1):s.column_dimensions[get_column_letter(i)].width=n
+ s.freeze_panes="A2";s.auto_filter.ref=s.dimensions
+ k=w.create_sheet("Key Fields");k.append(["File Name","Pmax","Module Serial Number","Tag ID","Method"])
+ for c in k[1]:c.font=Font(bold=True,color="FFFFFF");c.fill=PatternFill("solid",fgColor="1F4E78")
+ for r in rs:k.append([r.get("file_name",""),r.get("pmax",""),r.get("serial",""),r.get("tag_id",""),r.get("method","")])
+ for i,n in enumerate([42,20,30,32,18],1):k.column_dimensions[get_column_letter(i)].width=n
+ raw=w.create_sheet("Full Text");raw.append(["File Name","Extracted Text"])
+ for r in rs:raw.append([r.get("file_name",""),r.get("full_text","")])
+ raw.column_dimensions["A"].width=42;raw.column_dimensions["B"].width=110
+ b=io.BytesIO();w.save(b);b.seek(0)
+ return send_file(b,as_attachment=True,download_name="complete_extraction_results.xlsx",mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.environ.get("PORT",5000)))

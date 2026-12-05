@@ -1,6 +1,1 @@
-Flask>=3.0
-PyMuPDF>=1.24
-Pillow>=10.0
-pytesseract>=0.3.10
-openpyxl>=3.1
-gunicorn>=22.0
+Flask>=3.0\nPyMuPDF>=1.24\nPillow>=10.0\npytesseract>=0.3.10\nopenpyxl>=3.1\ngunicorn>=22.0\n
