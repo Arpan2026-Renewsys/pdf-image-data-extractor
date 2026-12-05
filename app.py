@@ -184,19 +184,50 @@ def extract():
 def export():
     results = (request.get_json(silent=True) or {}).get('results', [])
     wb = Workbook()
-    sheet = wb.active
-    sheet.title = 'All Extracted Fields'
-    sheet.append(['File Name', 'Field / Parameter', 'Extracted Value', 'Method'])
-    for cell in sheet[1]:
+
+    # Main sheet: one file per row, one extracted field per column.
+    matrix = wb.active
+    matrix.title = 'File-wise Matrix'
+    field_names = []
+    for result in results:
+        for item in result.get('fields', []):
+            field = str(item.get('field', '')).strip()
+            if field and field not in field_names:
+                field_names.append(field)
+    headers = ['File Name'] + field_names + ['Extraction Method']
+    matrix.append(headers)
+    for cell in matrix[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='1F4E78')
+    for result in results:
+        values = {}
+        for item in result.get('fields', []):
+            field = str(item.get('field', '')).strip()
+            if field and field not in values:
+                values[field] = item.get('value', '')
+        matrix.append([result.get('file_name', '')] +
+                      [values.get(field, '') for field in field_names] +
+                      [result.get('method', '')])
+    matrix.freeze_panes = 'B2'
+    matrix.auto_filter.ref = matrix.dimensions
+    matrix.column_dimensions['A'].width = 42
+    for col in range(2, len(headers) + 1):
+        matrix.column_dimensions[get_column_letter(col)].width = 24
+
+    # Detailed long-format sheet retained for traceability.
+    detail = wb.create_sheet('All Extracted Fields')
+    detail.append(['File Name', 'Field / Parameter', 'Extracted Value', 'Method'])
+    for cell in detail[1]:
         cell.font = Font(bold=True, color='FFFFFF')
         cell.fill = PatternFill('solid', fgColor='1F4E78')
     for result in results:
         for item in result.get('fields', []):
-            sheet.append([result.get('file_name', ''), item['field'], item['value'], result.get('method', '')])
+            detail.append([result.get('file_name', ''), item['field'], item['value'], result.get('method', '')])
     for i, width in enumerate([42, 32, 55, 18], 1):
-        sheet.column_dimensions[get_column_letter(i)].width = width
-    sheet.freeze_panes = 'A2'
-    sheet.auto_filter.ref = sheet.dimensions
+        detail.column_dimensions[get_column_letter(i)].width = width
+    detail.freeze_panes = 'A2'
+    detail.auto_filter.ref = detail.dimensions
+
     key = wb.create_sheet('Key Fields')
     key.append(['File Name', 'Pmax', 'Module Serial Number', 'Tag ID', 'Method'])
     for cell in key[1]:
@@ -206,12 +237,14 @@ def export():
         key.append([result.get('file_name', ''), result.get('pmax', ''), result.get('serial', ''), result.get('tag_id', ''), result.get('method', '')])
     for i, width in enumerate([42, 20, 30, 32, 18], 1):
         key.column_dimensions[get_column_letter(i)].width = width
+
     raw = wb.create_sheet('Full Text')
     raw.append(['File Name', 'Extracted Text'])
     for result in results:
         raw.append([result.get('file_name', ''), result.get('full_text', '')])
     raw.column_dimensions['A'].width = 42
     raw.column_dimensions['B'].width = 110
+
     stream = io.BytesIO()
     wb.save(stream)
     stream.seek(0)
