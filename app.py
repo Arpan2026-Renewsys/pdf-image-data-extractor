@@ -1,70 +1,8 @@
-import os,re,io,uuid
-from pathlib import Path
-from flask import Flask,render_template,request,send_file,jsonify
-import fitz,pytesseract
-from PIL import Image
-from openpyxl import Workbook
-from openpyxl.styles import Font,PatternFill
-from openpyxl.utils import get_column_letter
-app=Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"]=150*1024*1024
-tmp=Path("/tmp/extractor_uploads");tmp.mkdir(exist_ok=True)
-allowed={".pdf",".png",".jpg",".jpeg",".tif",".tiff",".bmp",".webp"}
-def ocr(im): return pytesseract.image_to_string(im.convert("RGB"),config="--oem 3 --psm 6")
-def readfile(p,e):
- if e==".pdf":
-  d=fitz.open(p); t="\\n".join(x.get_text("text") for x in d)
-  if len(re.sub(r"\\s+","",t))>25:return t,"PDF text"
-  return "\\n".join(ocr(Image.open(io.BytesIO(x.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).tobytes("png")))) for x in d),"OCR"
- with Image.open(p) as im:return ocr(im),"OCR"
-def fields_from(t):
- out=[];seen=set()
- for line in t.replace("\\r","\\n").splitlines():
-  for part in re.split(r"\\s{2,}",line.strip()):
-   if ":" not in part:continue
-   k,v=[re.sub(r"\\s+"," ",x).strip(" :;|") for x in part.split(":",1)]
-   if not k or not v or len(k)>65 or len(v)>180 or not re.search("[A-Za-z]",k):continue
-   sig=(k.casefold(),v.casefold())
-   if sig not in seen:seen.add(sig);out.append({"field":k,"value":v})
- return out
-def special(fs,term):
- return next((x["value"] for x in fs if term in x["field"].casefold()),"Not found")
-@app.get("/")
-def home():return render_template("index.html")
-@app.post("/extract")
-def extract():
- fs=request.files.getlist("files")
- if not fs or all(not x.filename for x in fs):return jsonify(error="Select files first"),400
- out=[]
- for f in fs:
-  if not f.filename:continue
-  name=Path(f.filename).name;e=Path(name).suffix.lower()
-  if e not in allowed:out.append({"file_name":name,"fields":[],"method":"Unsupported","pmax":"-","serial":"-","tag_id":"-","full_text":""});continue
-  p=tmp/(uuid.uuid4().hex+e);f.save(p)
-  try:
-   t,m=readfile(p,e);a=fields_from(t)
-   out.append({"file_name":name,"fields":a,"method":m,"pmax":special(a,"pmax"),"serial":special(a,"serial"),"tag_id":special(a,"tag id"),"full_text":t})
-  except Exception as ex:out.append({"file_name":name,"fields":[],"method":"Error","pmax":"-","serial":str(ex)[:100],"tag_id":"-","full_text":""})
-  finally:
-   try:p.unlink()
-   except:pass
- return jsonify(results=out)
-@app.post("/export")
-def export():
- rs=(request.get_json(silent=True) or {}).get("results",[])
- w=Workbook();s=w.active;s.title="All Extracted Fields";s.append(["File Name","Field / Parameter","Extracted Value","Method"])
- for c in s[1]:c.font=Font(bold=True,color="FFFFFF");c.fill=PatternFill("solid",fgColor="1F4E78")
- for r in rs:
-  for x in r.get("fields",[]):s.append([r.get("file_name",""),x["field"],x["value"],r.get("method","")])
- for i,n in enumerate([42,32,55,18],1):s.column_dimensions[get_column_letter(i)].width=n
- s.freeze_panes="A2";s.auto_filter.ref=s.dimensions
- k=w.create_sheet("Key Fields");k.append(["File Name","Pmax","Module Serial Number","Tag ID","Method"])
- for c in k[1]:c.font=Font(bold=True,color="FFFFFF");c.fill=PatternFill("solid",fgColor="1F4E78")
- for r in rs:k.append([r.get("file_name",""),r.get("pmax",""),r.get("serial",""),r.get("tag_id",""),r.get("method","")])
- for i,n in enumerate([42,20,30,32,18],1):k.column_dimensions[get_column_letter(i)].width=n
- raw=w.create_sheet("Full Text");raw.append(["File Name","Extracted Text"])
- for r in rs:raw.append([r.get("file_name",""),r.get("full_text","")])
- raw.column_dimensions["A"].width=42;raw.column_dimensions["B"].width=110
- b=io.BytesIO();w.save(b);b.seek(0)
- return send_file(b,as_attachment=True,download_name="complete_extraction_results.xlsx",mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.environ.get("PORT",5000)))
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Complete Data Extractor</title><style>
+body{font:15px Arial;background:#f4f6fa;color:#172033;margin:25px}.wrap{max-width:1100px;margin:auto}.box{background:white;border:1px solid #ddd;border-radius:12px;padding:20px;margin:16px 0}.drop{border:2px dashed #9aa;padding:28px;text-align:center}button{padding:11px 16px;border:0;border-radius:7px;background:#175cd3;color:white;margin:12px 6px 0 0;cursor:pointer}button:disabled{opacity:.5}table{border-collapse:collapse;width:100%;margin-top:14px}td,th{text-align:left;padding:10px;border-bottom:1px solid #ddd;vertical-align:top}th{background:#eef2f8}.muted{color:#667}details{margin-top:6px}.kv{display:grid;grid-template-columns:1fr 2fr;padding:5px;border-bottom:1px solid #eee;overflow-wrap:anywhere}</style></head><body><div class="wrap"><h1>Complete PDF & Image Data Extractor</h1><p class="muted">Automatic extraction of document fields, fixed details, variable readings and Tag ID.</p><div class="box"><div class="drop"><b>Upload multiple PDFs or images</b><p>PDF, JPG, PNG, TIFF, BMP, WEBP</p><input id="files" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.bmp,.webp"></div><button id="go" onclick="run()">Extract All Details</button><button id="ex" onclick="excel()" disabled>Export Complete Excel</button><button onclick="clearAll()">Clear</button><span id="status" class="muted"></span><p class="muted">Excel has All Extracted Fields, Key Fields (Pmax, Serial Number, Tag ID), and Full Text sheets.</p></div><div class="box"><h3>File-wise results</h3><div id="out" class="muted">No files processed yet.</div></div></div><script>
+let rows=[];const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function run(){let fs=document.getElementById("files").files;if(!fs.length){status.textContent="Select files first.";return}let fd=new FormData();for(let f of fs)fd.append("files",f);go.disabled=true;status.textContent="Processing…";try{let r=await fetch("/extract",{method:"POST",body:fd}),d=await r.json();if(!r.ok)throw Error(d.error);rows=d.results;render();ex.disabled=!rows.length;status.textContent="Processed "+rows.length+" file(s)."}catch(e){status.textContent=e.message}finally{go.disabled=false}}
+function render(){out.innerHTML="<table><tr><th>File</th><th>Fields found</th><th>Pmax</th><th>Serial No.</th><th>Tag ID</th><th>Method</th></tr>"+rows.map(r=>`<tr><td>${esc(r.file_name)}<details><summary>View all fields</summary>${r.fields.map(x=>`<div class="kv"><b>${esc(x.field)}</b><span>${esc(x.value)}</span></div>`).join("")}</details></td><td>${r.fields.length}</td><td>${esc(r.pmax)}</td><td>${esc(r.serial)}</td><td>${esc(r.tag_id)}</td><td>${esc(r.method)}</td></tr>`).join("")+"</table>"}
+async function excel(){let r=await fetch("/export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({results:rows})});if(!r.ok){status.textContent="Export failed";return}let b=await r.blob(),u=URL.createObjectURL(b),a=document.createElement("a");a.href=u;a.download="complete_extraction_results.xlsx";a.click();URL.revokeObjectURL(u)}
+function clearAll(){rows=[];files.value="";ex.disabled=true;out.textContent="No files processed yet.";status.textContent=""}
+</script></body></html>
